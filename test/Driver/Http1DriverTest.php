@@ -18,6 +18,7 @@ use Amp\Http\Server\DefaultErrorHandler;
 use Amp\Http\Server\Driver\Http1Driver;
 use Amp\Http\Server\Driver\Http2Driver;
 use Amp\Http\Server\Driver\HttpDriver;
+use Amp\Http\Server\Driver\RequestUriFactory;
 use Amp\Http\Server\Driver\UpgradedSocket;
 use Amp\Http\Server\ErrorHandler;
 use Amp\Http\Server\Request;
@@ -1407,5 +1408,260 @@ class Http1DriverTest extends HttpDriverTest
         $output->close();
 
         self::assertStringStartsWith('HTTP/1.0 503', $output->buffer());
+    }
+
+    /**
+     * @return array{Request|null, string} The request received by the request handler and the written output.
+     */
+    private function handleRequestWithUriFactory(
+        string $msg,
+        ?RequestUriFactory $requestUriFactory = null,
+        bool $allowHttp2Upgrade = false,
+    ): array {
+        $request = null;
+
+        $driver = new Http1Driver(
+            new ClosureRequestHandler(function (Request $req) use (&$request): Response {
+                $request = $req;
+
+                return new Response(HttpStatus::NO_CONTENT);
+            }),
+            new DefaultErrorHandler(), // Using concrete instance to generate error response.
+            new NullLogger,
+            allowHttp2Upgrade: $allowHttp2Upgrade,
+            requestUriFactory: $requestUriFactory,
+        );
+
+        $driver->handleClient(
+            $this->createClientMock(),
+            new ReadableBuffer($msg),
+            $output = new WritableBuffer,
+        );
+
+        if (!$output->isClosed()) {
+            $output->close();
+        }
+
+        return [$request, $output->buffer()];
+    }
+
+    public function provideDefaultRequestUriCases(): iterable
+    {
+        yield 'malformed target with space' => [
+            "GET /a b HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            null,
+            "Bad Request: invalid request line",
+        ];
+
+        yield 'host with space' => [
+            "GET / HTTP/1.1\r\nHost: exa mple\r\n\r\n",
+            null,
+            "Bad Request: invalid host header",
+        ];
+
+        yield 'unterminated IPv6 host' => [
+            "GET / HTTP/1.1\r\nHost: [::1\r\n\r\n",
+            null,
+            "Bad Request: invalid host header",
+        ];
+
+        yield 'non-ASCII host' => [
+            "GET / HTTP/1.1\r\nHost: bücher.example\r\n\r\n",
+            null,
+            "Bad Request: invalid host header",
+        ];
+
+        yield 'invalid IPv6 host rejected by league/uri' => [
+            "GET / HTTP/1.1\r\nHost: [1::2::3]\r\n\r\n",
+            null,
+            "Bad Request: invalid target",
+        ];
+
+        yield 'IPv6 host with port' => [
+            "GET /foo?bar HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n",
+            "http://[::1]:8080/foo?bar",
+            null,
+        ];
+
+        yield 'absolute-form matching host' => [
+            "GET http://localhost:8080/foo?bar HTTP/1.1\r\nHost: localhost:8080\r\n\r\n",
+            "http://localhost:8080/foo?bar",
+            null,
+        ];
+
+        // league/uri omits the default port, so it never matches the port of the local address.
+        yield 'absolute-form with default port' => [
+            "GET http://localhost/foo HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            null,
+            "Bad Request: target host mis-matched to host header",
+        ];
+
+        yield 'absolute-form mismatching host' => [
+            "GET http://example.com:8080/foo HTTP/1.1\r\nHost: localhost:8080\r\n\r\n",
+            null,
+            "Bad Request: target host mis-matched to host header",
+        ];
+
+        yield 'absolute-form without path' => [
+            "GET http://localhost:8080 HTTP/1.1\r\nHost: localhost:8080\r\n\r\n",
+            null,
+            "Bad Request: no request path provided in target",
+        ];
+
+        yield 'asterisk-form' => [
+            "OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "http://localhost",
+            null,
+        ];
+
+        yield 'authority-form' => [
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+            "//example.com:443",
+            null,
+        ];
+    }
+
+    /**
+     * @dataProvider provideDefaultRequestUriCases
+     */
+    public function testDefaultRequestUriFactory(string $msg, ?string $expectedUri, ?string $expectedError): void
+    {
+        [$request, $output] = $this->handleRequestWithUriFactory($msg);
+
+        if ($expectedError !== null) {
+            self::assertNull($request);
+            self::assertStringStartsWith("HTTP/1.0 400 $expectedError", $output);
+            return;
+        }
+
+        self::assertInstanceOf(Request::class, $request);
+        self::assertInstanceOf(Uri\Http::class, $request->getUri());
+        self::assertSame($expectedUri, (string) $request->getUri());
+    }
+
+    public function testDefaultRequestUriFactoryInvalidPercentEncoding(): void
+    {
+        // Whether league/uri rejects or re-encodes "%zz" depends on its version, so compare to league/uri directly.
+        try {
+            $expectedUri = (string) Uri\Http::fromComponents([
+                "scheme" => "http",
+                "host" => "localhost",
+                "port" => 80,
+                "path" => "/%zz",
+                "query" => null,
+            ]);
+        } catch (Uri\Contracts\UriException) {
+            $expectedUri = null;
+        }
+
+        [$request, $output] = $this->handleRequestWithUriFactory("GET /%zz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+        if ($expectedUri === null) {
+            self::assertNull($request);
+            self::assertStringStartsWith("HTTP/1.0 400 Bad Request: invalid target", $output);
+            return;
+        }
+
+        self::assertInstanceOf(Request::class, $request);
+        self::assertSame($expectedUri, (string) $request->getUri());
+    }
+
+    public function provideRequestUriFactoryCalls(): iterable
+    {
+        yield 'origin-form' => [
+            "GET /foo?bar#baz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            ['createFromComponents', ["http", "localhost", 80, "/foo", "bar"]],
+            "http://localhost/foo?bar",
+        ];
+
+        yield 'asterisk-form' => [
+            "OPTIONS * HTTP/1.1\r\nHost: localhost:8080\r\n\r\n",
+            ['createFromComponents', ["http", "localhost", 8080, null, null]],
+            "http://localhost:8080",
+        ];
+
+        yield 'absolute-form' => [
+            "GET http://localhost:8080/foo HTTP/1.1\r\nHost: localhost:8080\r\n\r\n",
+            ['createFromString', ["http://localhost:8080/foo"]],
+            "http://localhost:8080/foo",
+        ];
+
+        yield 'authority-form' => [
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+            ['createFromComponents', [null, "example.com", 443, null, null]],
+            "//example.com:443",
+        ];
+    }
+
+    /**
+     * @dataProvider provideRequestUriFactoryCalls
+     */
+    public function testRequestUriFactoryIsUsed(string $msg, array $expectedCall, string $expectedUri): void
+    {
+        $requestUriFactory = new SpyRequestUriFactory();
+
+        [$request] = $this->handleRequestWithUriFactory($msg, $requestUriFactory);
+
+        self::assertSame([$expectedCall], $requestUriFactory->calls);
+        self::assertInstanceOf(Request::class, $request);
+        self::assertSame($expectedUri, (string) $request->getUri());
+    }
+
+    public function testRequestUriFactoryInvalidRequestUriException(): void
+    {
+        $requestUriFactory = new SpyRequestUriFactory(throw: true);
+
+        [$request, $output] = $this->handleRequestWithUriFactory(
+            "GET /foo HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            $requestUriFactory,
+        );
+
+        self::assertNull($request);
+        self::assertCount(1, $requestUriFactory->thrown);
+        self::assertStringStartsWith("HTTP/1.0 400 Bad Request: invalid target", $output);
+    }
+
+    public function testRequestUriFactoryIsUsedAfterHttp2Upgrade(): void
+    {
+        $requestUriFactory = new SpyRequestUriFactory();
+
+        $settings = \strtr(\base64_encode(\pack("nN", 1, 1)), "+/", "-_");
+        $payload = "GET /path HTTP/1.1\r\n" .
+            "Host: foo.bar\r\n" .
+            "Connection: upgrade\r\n" .
+            "Upgrade: h2c\r\n" .
+            "http2-settings: $settings\r\n" .
+            "\r\n" .
+            Http2DriverTest::packHeader([
+                ":authority" => ["foo.bar"],
+                ":path" => ["/h2"],
+                ":scheme" => ["http"],
+                ":method" => ["GET"],
+            ], stream: 3);
+
+        $this->handleRequestWithUriFactory($payload, $requestUriFactory, allowHttp2Upgrade: true);
+
+        self::assertSame([
+            ['createFromComponents', ["http", "foo.bar", 80, "/path", null]], // HTTP/1.1 upgrade request
+            ['createFromComponents', ["http", "foo.bar", 80, "/h2", null]], // HTTP/2 request on stream 3
+        ], $requestUriFactory->calls);
+    }
+
+    public function testRequestUriFactoryIsUsedWithNativeHttp2(): void
+    {
+        $requestUriFactory = new SpyRequestUriFactory();
+
+        $payload = Http2Parser::PREFACE . Http2DriverTest::packHeader([
+            ":authority" => ["localhost"],
+            ":path" => ["/h2"],
+            ":scheme" => ["http"],
+            ":method" => ["GET"],
+        ]);
+
+        $this->handleRequestWithUriFactory($payload, $requestUriFactory, allowHttp2Upgrade: true);
+
+        self::assertSame([
+            ['createFromComponents', ["http", "localhost", 80, "/h2", null]],
+        ], $requestUriFactory->calls);
     }
 }

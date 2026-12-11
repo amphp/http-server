@@ -28,6 +28,7 @@ use Amp\Pipeline\ConcurrentIterator;
 use Amp\Pipeline\Pipeline;
 use Amp\Pipeline\Queue;
 use Amp\TimeoutCancellation;
+use League\Uri;
 use Psr\Log\NullLogger;
 use Revolt\EventLoop;
 use function Amp\async;
@@ -1515,5 +1516,103 @@ class Http2DriverTest extends HttpDriverTest
                 'buffer' => $frameBuffer,
             ];
         }
+    }
+
+    private static function packRequest(string $authority, string $path, string $method = "GET"): string
+    {
+        $input = Http2Parser::PREFACE;
+        $input .= self::packFrame(\pack("N", 100), Http2Parser::WINDOW_UPDATE, Http2Parser::NO_FLAG);
+        $input .= self::packHeader([
+            ":authority" => [$authority],
+            ":path" => [$path],
+            ":scheme" => ["http"],
+            ":method" => [$method],
+        ]);
+
+        return $input;
+    }
+
+    private function assertInvalidRequestUriConnectionError(): void
+    {
+        $frames = self::unpackFrames(buffer($this->output->getSource()));
+
+        $goAway = \array_values(\array_filter(
+            $frames,
+            fn (array $frame) => $frame['type'] === Http2Parser::GOAWAY,
+        ));
+
+        self::assertCount(1, $goAway);
+        self::assertSame(Http2Parser::PROTOCOL_ERROR, \unpack('N', $goAway[0]['payload'], 4)[1]);
+        self::assertSame("Invalid request URI", \substr($goAway[0]['payload'], 8));
+        self::assertSame([], $this->requests);
+    }
+
+    public function testDefaultRequestUriFactoryWithIpv6Authority(): void
+    {
+        $this->givenInput(new ReadableBuffer(self::packRequest("[::1]:8080", "/foo?bar")));
+
+        $request = $this->whenRequestIsReceived();
+
+        self::assertInstanceOf(Uri\Http::class, $request->getUri());
+        self::assertSame("http://[::1]:8080/foo?bar", (string) $request->getUri());
+    }
+
+    public function testDefaultRequestUriFactoryWithInvalidIpv6Authority(): void
+    {
+        $this->givenInput(new ReadableBuffer(self::packRequest("[1::2::3]", "/foo")));
+
+        $this->whenClientIsHandled();
+
+        $this->assertInvalidRequestUriConnectionError();
+    }
+
+    public function provideRequestUriFactoryCalls(): iterable
+    {
+        yield 'origin-form' => [
+            "GET",
+            "/foo?bar#baz",
+            ["http", "localhost", 8888, "/foo", "bar"],
+            "http://localhost:8888/foo?bar",
+        ];
+
+        yield 'asterisk-form' => [
+            "OPTIONS",
+            "*",
+            ["http", "localhost", 8888, null, null],
+            "http://localhost:8888",
+        ];
+    }
+
+    /**
+     * @dataProvider provideRequestUriFactoryCalls
+     */
+    public function testRequestUriFactoryIsUsed(
+        string $method,
+        string $path,
+        array $expectedArguments,
+        string $expectedUri,
+    ): void {
+        $requestUriFactory = new SpyRequestUriFactory();
+        $this->initDriver(['requestUriFactory' => $requestUriFactory]);
+
+        $this->givenInput(new ReadableBuffer(self::packRequest("localhost:8888", $path, $method)));
+
+        $request = $this->whenRequestIsReceived();
+
+        self::assertSame([['createFromComponents', $expectedArguments]], $requestUriFactory->calls);
+        self::assertSame($expectedUri, (string) $request->getUri());
+    }
+
+    public function testRequestUriFactoryInvalidRequestUriException(): void
+    {
+        $requestUriFactory = new SpyRequestUriFactory(throw: true);
+        $this->initDriver(['requestUriFactory' => $requestUriFactory]);
+
+        $this->givenInput(new ReadableBuffer(self::packRequest("localhost:8888", "/foo")));
+
+        $this->whenClientIsHandled();
+
+        self::assertCount(1, $requestUriFactory->thrown);
+        $this->assertInvalidRequestUriConnectionError();
     }
 }

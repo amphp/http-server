@@ -63,8 +63,11 @@ final class Http1Driver extends AbstractHttpDriver
 
     private readonly DeferredCancellation $deferredCancellation;
 
+    private readonly RequestUriFactory $requestUriFactory;
+
     /**
      * @param positive-int $headerSizeLimit
+     * @param RequestUriFactory|null $requestUriFactory Defaults to {@see LeagueRequestUriFactory}.
      */
     public function __construct(
         RequestHandler $requestHandler,
@@ -74,9 +77,11 @@ final class Http1Driver extends AbstractHttpDriver
         private readonly int $headerSizeLimit = self::DEFAULT_HEADER_SIZE_LIMIT,
         private readonly int $bodySizeLimit = self::DEFAULT_BODY_SIZE_LIMIT,
         private readonly bool $allowHttp2Upgrade = false,
+        ?RequestUriFactory $requestUriFactory = null,
     ) {
         parent::__construct($requestHandler, $errorHandler, $logger);
 
+        $this->requestUriFactory = $requestUriFactory ?? new LeagueRequestUriFactory();
         $this->pendingResponse = Future::complete();
         $this->deferredCancellation = new DeferredCancellation();
     }
@@ -183,6 +188,7 @@ final class Http1Driver extends AbstractHttpDriver
                             headerSizeLimit: $this->headerSizeLimit,
                             bodySizeLimit: $this->bodySizeLimit,
                             pushEnabled: false,
+                            requestUriFactory: $this->requestUriFactory,
                         );
 
                         $this->http2driver->handleClient(
@@ -285,21 +291,11 @@ final class Http1Driver extends AbstractHttpDriver
                             $target = \substr($target, 0, $position);
                         }
 
-                        $uri = Uri\Http::fromComponents([
-                            "scheme" => $scheme,
-                            "host" => $host,
-                            "port" => $port,
-                            "path" => $target,
-                            "query" => $query,
-                        ]);
+                        $uri = $this->requestUriFactory->createFromComponents($scheme, $host, $port, $target, $query);
                     } elseif ($target === "*") { // asterisk-form
-                        $uri = Uri\Http::fromComponents([
-                            "scheme" => $scheme,
-                            "host" => $host,
-                            "port" => $port,
-                        ]);
+                        $uri = $this->requestUriFactory->createFromComponents($scheme, $host, $port);
                     } elseif (\preg_match("#^https?://#i", $target)) { // absolute-form
-                        $uri = Uri\Http::new($target);
+                        $uri = $this->requestUriFactory->createFromString($target);
 
                         if ($uri->getHost() !== $host || $uri->getPort() !== $port) {
                             throw new ClientException(
@@ -333,12 +329,9 @@ final class Http1Driver extends AbstractHttpDriver
                             );
                         }
 
-                        $uri = Uri\Http::fromComponents([
-                            "host" => $matches[1],
-                            "port" => (int) $matches[2],
-                        ]);
+                        $uri = $this->requestUriFactory->createFromComponents(null, $matches[1], (int) $matches[2]);
                     }
-                } catch (Uri\Contracts\UriException $exception) {
+                } catch (Uri\Contracts\UriException|InvalidRequestUriException $exception) {
                     throw new ClientException(
                         $this->client,
                         "Bad Request: invalid target",
@@ -388,6 +381,7 @@ final class Http1Driver extends AbstractHttpDriver
                         bodySizeLimit: $this->bodySizeLimit,
                         pushEnabled: false,
                         settings: $h2cSettings,
+                        requestUriFactory: $this->requestUriFactory,
                     );
 
                     $this->http2driver->initializeWriting($this->client, $this->writableStream);

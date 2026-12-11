@@ -124,8 +124,11 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
 
     private readonly HPack $hpack;
 
+    private readonly RequestUriFactory $requestUriFactory;
+
     /**
      * @param positive-int $headerSizeLimit
+     * @param RequestUriFactory|null $requestUriFactory Defaults to {@see LeagueRequestUriFactory}.
      */
     public function __construct(
         RequestHandler $requestHandler,
@@ -138,8 +141,11 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
         private readonly int $concurrentStreamLimit = self::DEFAULT_CONCURRENT_STREAM_LIMIT,
         private readonly bool $pushEnabled = true,
         private readonly ?string $settings = null,
+        ?RequestUriFactory $requestUriFactory = null,
     ) {
         parent::__construct($requestHandler, $errorHandler, $logger);
+
+        $this->requestUriFactory = $requestUriFactory ?? new LeagueRequestUriFactory();
 
         $this->remainingStreams = $concurrentStreamLimit;
         $this->allowsPush = $pushEnabled;
@@ -1075,21 +1081,11 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
 
         try {
             if ($target === "*") {
-                $uri = Uri\Http::fromComponents([
-                    "scheme" => $scheme,
-                    "host" => $host,
-                    "port" => $port,
-                ]);
+                $uri = $this->requestUriFactory->createFromComponents($scheme, $host, $port);
             } else {
-                $uri = Uri\Http::fromComponents([
-                    "scheme" => $scheme,
-                    "host" => $host,
-                    "port" => $port,
-                    "path" => $target,
-                    "query" => $query,
-                ]);
+                $uri = $this->requestUriFactory->createFromComponents($scheme, $host, $port, $target, $query);
             }
-        } catch (Uri\Contracts\UriException $exception) {
+        } catch (Uri\Contracts\UriException|InvalidRequestUriException $exception) {
             throw new Http2ConnectionException(
                 "Invalid request URI",
                 Http2Parser::PROTOCOL_ERROR
