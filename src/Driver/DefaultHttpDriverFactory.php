@@ -12,6 +12,7 @@ final class DefaultHttpDriverFactory implements HttpDriverFactory
      * @param positive-int $headerSizeLimit
      * @param bool $allowHttp2Upgrade Requires HTTP/2 support to be enabled.
      * @param bool $pushEnabled Requires HTTP/2 support to be enabled.
+     * @param RequestUriFactory|null $requestUriFactory Defaults to {@see LeagueRequestUriFactory}.
      */
     public function __construct(
         private readonly PsrLogger $logger,
@@ -22,6 +23,7 @@ final class DefaultHttpDriverFactory implements HttpDriverFactory
         private readonly bool $http2Enabled = true,
         private readonly bool $allowHttp2Upgrade = false,
         private readonly bool $pushEnabled = true,
+        private readonly ?RequestUriFactory $requestUriFactory = null,
     ) {
     }
 
@@ -41,6 +43,7 @@ final class DefaultHttpDriverFactory implements HttpDriverFactory
                 headerSizeLimit: $this->headerSizeLimit,
                 bodySizeLimit: $this->bodySizeLimit,
                 pushEnabled: $this->pushEnabled,
+                requestUriFactory: $this->requestUriFactory,
             );
         }
 
@@ -52,6 +55,7 @@ final class DefaultHttpDriverFactory implements HttpDriverFactory
             headerSizeLimit: $this->headerSizeLimit,
             bodySizeLimit: $this->bodySizeLimit,
             allowHttp2Upgrade: $this->http2Enabled && $this->allowHttp2Upgrade,
+            requestUriFactory: $this->requestUriFactory,
         );
     }
 
