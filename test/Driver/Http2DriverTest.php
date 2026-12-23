@@ -877,6 +877,71 @@ class Http2DriverTest extends HttpDriverTest
         $input->complete();
     }
 
+    public function testClientCanFinishRequestWhenBodyIsDiscarded(): void
+    {
+        $this->driver = new Http2Driver(
+            new ClosureRequestHandler(fn () => new Response(HttpStatus::UNAUTHORIZED, body: "denied")),
+            $this->createMock(ErrorHandler::class),
+            new NullLogger,
+        );
+
+        $input = new Queue;
+        $this->givenInput(new ReadableIterableStream($input->pipe()));
+        $frames = $this->whenReceivingFrames();
+
+        $input->push(Http2Parser::PREFACE);
+
+        $headers = [
+            ":authority" => "localhost",
+            ":path" => "/",
+            ":scheme" => "http",
+            ":method" => "POST",
+        ];
+        $input->push(self::packHeader($headers, continue: true));
+
+        // A referenced timer bounds the wait, as TimeoutCancellation would let the event loop stop first.
+        $deadline = new DeferredCancellation;
+        $deadlineWatcher = EventLoop::delay(1, static fn () => $deadline->cancel());
+
+        $window = Http2Driver::DEFAULT_WINDOW_SIZE;
+        $unsent = 100_000;
+        $responseEnded = false;
+
+        try {
+            while ($unsent > 0) {
+                // Only start sending the body once the response is complete and the body has been discarded.
+                if ($responseEnded && $window > 0) {
+                    $length = \min($unsent, $window, Http2Driver::DEFAULT_MAX_FRAME_SIZE);
+                    $unsent -= $length;
+                    $window -= $length;
+                    $flags = $unsent === 0 ? Http2Parser::END_STREAM : Http2Parser::NO_FLAG;
+                    $input->push(self::packFrame(\str_repeat("_", $length), Http2Parser::DATA, $flags, 1));
+                    continue;
+                }
+
+                self::assertTrue($frames->continue($deadline->getCancellation()));
+                $frame = $frames->getValue();
+                self::assertNotSame(Http2Parser::RST_STREAM, $frame['type']);
+
+                if ($frame['stream'] === 1) {
+                    if ($frame['type'] === Http2Parser::WINDOW_UPDATE) {
+                        $window += \unpack("N", $frame['buffer'])[1];
+                    } elseif ($frame['flags'] & Http2Parser::END_STREAM) {
+                        $responseEnded = true;
+                    }
+                }
+            }
+        } catch (CancelledException) {
+            // The server did not replenish the window.
+        }
+
+        EventLoop::cancel($deadlineWatcher);
+
+        self::assertSame(0, $unsent, "The client was not able to send the remaining request body");
+
+        $input->complete();
+    }
+
     public function testConcurrentWindowUpdatesWithSuspendedWrites(): void
     {
         $body = \random_bytes(100_000);

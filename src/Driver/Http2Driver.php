@@ -28,6 +28,7 @@ use Amp\Http\Server\RequestBody;
 use Amp\Http\Server\RequestHandler;
 use Amp\Http\Server\Response;
 use Amp\Http\Server\Trailers;
+use Amp\Pipeline\DisposedException;
 use Amp\Pipeline\Queue;
 use Amp\Socket\InternetAddress;
 use League\Uri;
@@ -1270,8 +1271,13 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
         $future = $this->bodyQueues[$streamId]->pushAsync($data);
 
         if ($stream->serverWindow <= self::MINIMUM_WINDOW) {
-            // Delay updating stream window until the body data has been consumed.
-            $future = $future->map(fn () => $this->incrementStreamServerWindow($streamId));
+            // Delay updating stream window until the body data has been consumed or the body has been discarded.
+            // In the latter case the client must still be able to send the remainder of the request.
+            $future = $future
+                ->catch(static fn (\Throwable $exception) => $exception instanceof DisposedException
+                    ? null
+                    : throw $exception)
+                ->map(fn () => $this->incrementStreamServerWindow($streamId));
         }
 
         $future->ignore();
