@@ -1380,6 +1380,58 @@ class Http2DriverTest extends HttpDriverTest
         $future->await();
     }
 
+    /**
+     * DATA frames which were already sent when the stream was closed count against the connection window.
+     */
+    public function testDataOnReleasedStreamIsReturnedToConnectionWindow(): void
+    {
+        $input = new Queue();
+        $this->givenInput(new ReadableIterableStream($input->iterate()));
+        $frames = $this->whenReceivingFrames();
+
+        $headers = [
+            ":authority" => ["localhost:8888"],
+            ":path" => ["/"],
+            ":scheme" => ["https"],
+            ":method" => ["GET"],
+        ];
+
+        $input->push(Http2Parser::PREFACE);
+        $input->push(self::packHeader($headers));
+
+        // Read frames until the response on stream 1 has ended.
+        while ($frames->continue()) {
+            $frame = $frames->getValue();
+            if ($frame['stream'] === 1 && $frame['flags'] & Http2Parser::END_STREAM) {
+                break;
+            }
+        }
+
+        delay(0.1); // Allow the stream to be released.
+
+        // Three frames leave less than the minimum window.
+        $data = \str_repeat("_", Http2Driver::DEFAULT_MAX_FRAME_SIZE);
+        for ($i = 0; $i < 3; $i++) {
+            $input->push(self::packFrame($data, Http2Parser::DATA, Http2Parser::NO_FLAG, 1));
+        }
+
+        $input->complete();
+
+        $increment = 0;
+        while ($frames->continue()) {
+            $frame = $frames->getValue();
+            if ($frame['type'] === Http2Parser::GOAWAY) {
+                break;
+            }
+
+            if ($frame['type'] === Http2Parser::WINDOW_UPDATE && $frame['stream'] === 0) {
+                $increment += \unpack("N", $frame['buffer'])[1];
+            }
+        }
+
+        self::assertGreaterThanOrEqual(3 * Http2Driver::DEFAULT_MAX_FRAME_SIZE, $increment);
+    }
+
     public function provideResetStreamFrames(): iterable
     {
         yield 'rapid-reset' => [

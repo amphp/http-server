@@ -1193,8 +1193,14 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
     #[\Override]
     public function handleData(int $streamId, string $data): void
     {
+        $length = \strlen($data);
+
         if (!isset($this->streams[$streamId], $this->bodyQueues[$streamId], $this->trailerDeferreds[$streamId])) {
             if ($streamId > 0 && $streamId <= $this->remoteStreamId) {
+                // The client may not know yet that the stream is closed. The data still counts against the
+                // connection window (RFC 9113, section 6.9).
+                $this->consumeConnectionWindow($length);
+
                 throw new Http2StreamException(
                     "Stream closed",
                     $streamId,
@@ -1218,25 +1224,18 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
             );
         }
 
-        $length = \strlen($data);
         if (!$length) {
             return;
         }
 
         $this->pinged = 0; // Reset ping count when non-empty data is received on a valid stream.
 
-        $this->serverWindow -= $length;
-        $stream->serverWindow -= $length;
-        $stream->receivedByteCount += $length;
-
         // RFC 9113, Section 6.9.1: a sender must not send a flow-controlled frame with a length that exceeds
         // the space available in either the connection or the stream flow-control window.
-        if ($this->serverWindow < 0) {
-            throw new Http2ConnectionException(
-                "Connection flow control window exceeded",
-                Http2Parser::FLOW_CONTROL_ERROR
-            );
-        }
+        $this->consumeConnectionWindow($length);
+
+        $stream->serverWindow -= $length;
+        $stream->receivedByteCount += $length;
 
         if ($stream->serverWindow < 0) {
             throw new Http2StreamException(
@@ -1258,11 +1257,6 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
             $this->timeoutTracker->update($streamId);
         }
 
-        if ($this->serverWindow <= self::MINIMUM_WINDOW) {
-            $this->serverWindow += self::MAX_INCREMENT;
-            $this->writeFrame(\pack("N", self::MAX_INCREMENT), Http2Parser::WINDOW_UPDATE, Http2Parser::NO_FLAG);
-        }
-
         if ($stream->expectedLength !== null) {
             $stream->expectedLength -= $length;
         }
@@ -1275,6 +1269,23 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
         }
 
         $future->ignore();
+    }
+
+    private function consumeConnectionWindow(int $length): void
+    {
+        $this->serverWindow -= $length;
+
+        if ($this->serverWindow < 0) {
+            throw new Http2ConnectionException(
+                "Connection flow control window exceeded",
+                Http2Parser::FLOW_CONTROL_ERROR
+            );
+        }
+
+        if ($this->serverWindow <= self::MINIMUM_WINDOW) {
+            $this->serverWindow += self::MAX_INCREMENT;
+            $this->writeFrame(\pack("N", self::MAX_INCREMENT), Http2Parser::WINDOW_UPDATE, Http2Parser::NO_FLAG);
+        }
     }
 
     private function incrementStreamServerWindow(int $streamId): void
