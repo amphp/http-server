@@ -1110,6 +1110,44 @@ class Http1DriverTest extends HttpDriverTest
         self::assertSame("2", $request->getProtocolVersion());
     }
 
+    public function testTimeoutSuspendedDuringRequestHandlerAfterHttp2Upgrade(): void
+    {
+        $driver = new Http1Driver(
+            new ClosureRequestHandler(function (): Response {
+                delay(2.5);
+                return new Response(body: "upgraded");
+            }),
+            $this->createMock(ErrorHandler::class),
+            new NullLogger,
+            connectionTimeout: 1,
+            allowHttp2Upgrade: true,
+        );
+
+        $input = new Queue;
+        $input->pushAsync(
+            "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: upgrade, http2-settings\r\n" .
+            "Upgrade: h2c\r\nHTTP2-Settings: \r\n\r\n" . Http2Parser::PREFACE
+        );
+
+        $output = new WritableBuffer;
+
+        async(fn () => $driver->handleClient(
+            $this->createClientMock(),
+            new ReadableIterableStream($input->iterate()),
+            $output,
+        ))->ignore();
+
+        delay(3);
+
+        $input->complete();
+        $output->close();
+
+        self::assertStringContainsString(
+            Http2DriverTest::packFrame("upgraded", Http2Parser::DATA, Http2Parser::NO_FLAG, 1),
+            $output->buffer(),
+        );
+    }
+
     public function testNativeHttp2(): void
     {
         $requestHandler = new ClosureRequestHandler(function (Request $req) use (&$request) {

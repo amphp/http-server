@@ -205,6 +205,9 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
             $this->remoteStreamId = \max(1, $this->remoteStreamId);
             $this->remainingStreams--;
 
+            // The request was already received, so the client is only waiting for the response on this stream.
+            $this->timeoutTracker->suspend(1);
+
             // Initial settings frame, sent immediately for upgraded connections.
             $this->writeFrame(
                 \pack(
@@ -1336,6 +1339,11 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
             $queue = $this->bodyQueues[$streamId];
 
             unset($this->bodyQueues[$streamId], $this->trailerDeferreds[$streamId]);
+
+            if ($stream->pendingWrite === null) {
+                // Nothing else is expected from the client until the request handler returns a response.
+                $this->timeoutTracker->suspend($streamId);
+            }
 
             $queue->complete();
             $deferred->complete([]);
