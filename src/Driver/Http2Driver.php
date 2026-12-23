@@ -1034,6 +1034,12 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
             throw new Http2StreamException("Shutting down", $streamId, Http2Parser::REFUSED_STREAM);
         }
 
+        // The :authority pseudo-header is optional (RFC 9113, section 8.3.1). If it is absent, use the host header, as
+        // sent by intermediaries following RFC 7540, section 8.1.2.3.
+        if (!isset($pseudo[":authority"]) && \count($headers["host"] ?? []) === 1) {
+            $pseudo[":authority"] = $headers["host"][0];
+        }
+
         if (!isset($pseudo[":method"], $pseudo[":path"], $pseudo[":scheme"], $pseudo[":authority"])
             || isset($headers["connection"])
             || $pseudo[":path"] === ''
