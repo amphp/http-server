@@ -36,7 +36,9 @@ final class Http1Driver extends AbstractHttpDriver
 {
     private static function makeHeaderReduceClosure(string $search): \Closure
     {
-        return static fn (bool $carry, string $header) => $carry || \strcasecmp($search, $header) === 0;
+        // The connection header is a comma-separated list of options, e.g. "TE, close".
+        return static fn (bool $carry, string $header) => $carry
+            || \in_array($search, \array_map(\trim(...), \explode(',', \strtolower($header))), true);
     }
 
     private ?Http2Driver $http2driver = null;

@@ -953,6 +953,45 @@ class Http1DriverTest extends HttpDriverTest
         return $data;
     }
 
+    /**
+     * @return iterable<string, array{string, list<string>, string}>
+     */
+    public function provideConnectionHeaders(): iterable
+    {
+        yield 'close' => ["1.1", ["close"], "close"];
+        yield 'close as last option' => ["1.1", ["TE, close"], "close"];
+        yield 'close as first option' => ["1.1", ["Close,TE"], "close"];
+        yield 'close in second header' => ["1.1", ["TE", "foo , close"], "close"];
+        yield 'no close' => ["1.1", ["TE, not-close"], "keep-alive"];
+        yield 'HTTP/1.0 keep-alive' => ["1.0", ["TE, Keep-Alive"], "keep-alive"];
+        yield 'HTTP/1.0 without keep-alive' => ["1.0", ["TE"], "close"];
+    }
+
+    /**
+     * @dataProvider provideConnectionHeaders
+     */
+    public function testConnectionHeaderOptions(string $protocol, array $headers, string $expected): void
+    {
+        $driver = new Http1Driver(
+            new ClosureRequestHandler(fn () => new Response(body: "test")),
+            $this->createMock(ErrorHandler::class),
+            new NullLogger,
+        );
+
+        $output = new WritableBuffer;
+
+        $payload = "GET / HTTP/$protocol\r\nHost: localhost\r\n";
+        foreach ($headers as $header) {
+            $payload .= "Connection: $header\r\n";
+        }
+
+        $driver->handleClient($this->createClientMock(), new ReadableBuffer($payload . "\r\n"), $output);
+
+        $output->close();
+
+        self::assertStringContainsString("\r\nconnection: $expected\r\n", $output->buffer());
+    }
+
     public function testBodylessResponseDoesNotDesyncConnection(): void
     {
         $driver = new Http1Driver(
