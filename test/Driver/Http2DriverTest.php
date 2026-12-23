@@ -1068,6 +1068,57 @@ class Http2DriverTest extends HttpDriverTest
         );
     }
 
+    public function testHostHeaderIsUsedWithoutAuthority(): void
+    {
+        $headers = [
+            ":path" => "/foo",
+            ":scheme" => "http",
+            ":method" => "GET",
+            "host" => "example.com:8080",
+        ];
+
+        $this->givenInput(new ReadableStreamChain(
+            new ReadableBuffer(Http2Parser::PREFACE . self::packHeader($headers)),
+            new ReadableIterableStream((new Queue)->pipe()),
+        ));
+
+        $request = $this->whenRequestIsReceived();
+
+        self::assertSame("http://example.com:8080/foo", (string) $request->getUri());
+    }
+
+    /**
+     * @return iterable<string, array{array<string, string|list<string>>}>
+     */
+    public function provideInvalidHosts(): iterable
+    {
+        yield 'none' => [[]];
+        yield 'multiple' => [["host" => ["example.com", "example.org"]]];
+        yield 'invalid' => [["host" => "example.com/foo"]];
+    }
+
+    /**
+     * @dataProvider provideInvalidHosts
+     */
+    public function testInvalidHostWithoutAuthority(array $hostHeaders): void
+    {
+        $headers = [":path" => "/", ":scheme" => "http", ":method" => "GET", ...$hostHeaders];
+
+        $this->givenInput(new ReadableBuffer(Http2Parser::PREFACE . self::packHeader($headers)));
+        $this->whenClientIsHandled();
+
+        self::assertSame([], $this->requests);
+        self::assertStringContainsString(
+            self::packFrame(
+                \pack("N", Http2Parser::PROTOCOL_ERROR),
+                Http2Parser::RST_STREAM,
+                Http2Parser::NO_FLAG,
+                1,
+            ),
+            buffer($this->output->getSource()),
+        );
+    }
+
     public function testSendingResponseBeforeRequestCompletes(): void
     {
         $headers = [
