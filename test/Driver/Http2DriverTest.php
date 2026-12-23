@@ -1298,6 +1298,91 @@ class Http2DriverTest extends HttpDriverTest
         $input->complete();
     }
 
+    public function testTimeoutSuspendedDuringRequestHandlerAfterRequestBody(): void
+    {
+        $this->driver = new Http2Driver(
+            new ClosureRequestHandler(function (Request $request): Response {
+                $body = $request->getBody()->buffer();
+                delay(2.5);
+                return new Response(HttpStatus::ACCEPTED, body: $body);
+            }),
+            $this->createMock(ErrorHandler::class),
+            new NullLogger,
+            streamTimeout: 1,
+            connectionTimeout: 1,
+        );
+
+        $headers = [
+            ":authority" => ["localhost:8888"],
+            ":path" => ["/"],
+            ":scheme" => ["https"],
+            ":method" => ["POST"],
+        ];
+
+        $input = new Queue();
+        $this->givenInput(new ReadableIterableStream($input->iterate()));
+        $frames = $this->whenReceivingFrames();
+
+        $input->push(Http2Parser::PREFACE);
+        $input->push(self::packHeader($headers, continue: true));
+        $input->push(self::packFrame("body", Http2Parser::DATA, Http2Parser::END_STREAM, 1));
+
+        $frames->continue(); // Skip settings frame.
+
+        self::assertTrue($frames->continue());
+        $frame = $frames->getValue();
+        self::assertSame(Http2Parser::HEADERS, $frame['type']);
+        self::assertSame(1, $frame['stream']);
+
+        self::assertTrue($frames->continue());
+        $frame = $frames->getValue();
+        self::assertSame(Http2Parser::DATA, $frame['type']);
+        self::assertSame("body", $frame['buffer']);
+
+        $input->complete();
+    }
+
+    public function testTimeoutNotSuspendedWhileResponseIsBlocked(): void
+    {
+        $this->driver = new Http2Driver(
+            new ClosureRequestHandler(fn () => new Response(body: "blocked")),
+            $this->createMock(ErrorHandler::class),
+            new NullLogger,
+            streamTimeout: 1,
+            connectionTimeout: 1,
+        );
+
+        $headers = [
+            ":authority" => ["localhost:8888"],
+            ":path" => ["/"],
+            ":scheme" => ["https"],
+            ":method" => ["POST"],
+        ];
+
+        $input = new Queue();
+        $this->givenInput(new ReadableIterableStream($input->iterate()));
+
+        $client = $this->createClientMock();
+        $closed = false;
+        $client->method('close')->willReturnCallback(function () use (&$closed): void {
+            $closed = true;
+        });
+
+        async(fn () => $this->whenClientIsHandled($client))->ignore();
+
+        // The client does not grant any window, so the response body cannot be sent.
+        $settings = \pack("nN", Http2Parser::INITIAL_WINDOW_SIZE, 0);
+        $input->push(Http2Parser::PREFACE);
+        $input->push(self::packFrame($settings, Http2Parser::SETTINGS, Http2Parser::NO_FLAG));
+        $input->push(self::packHeader($headers, continue: true));
+        delay(0.1); // Allow the response to be generated before the request ends.
+        $input->push(self::packFrame("", Http2Parser::DATA, Http2Parser::END_STREAM, 1));
+
+        delay(5); // Stream timeout followed by the connection timeout.
+
+        self::assertTrue($closed, "The connection of an unresponsive client was not closed");
+    }
+
     /**
      * DATA frame on a stream that was never opened must result in a connection error.
      */
