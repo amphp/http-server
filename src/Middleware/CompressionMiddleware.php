@@ -6,6 +6,7 @@ use Amp\ByteStream\ReadableIterableStream;
 use Amp\ByteStream\ReadableStream;
 use Amp\Cache\LocalCache;
 use Amp\CancelledException;
+use Amp\Http\HttpStatus;
 use Amp\Http\Server\Middleware;
 use Amp\Http\Server\Request;
 use Amp\Http\Server\RequestHandler;
@@ -57,6 +58,10 @@ final class CompressionMiddleware implements Middleware
         $response = $requestHandler->handleRequest($request);
 
         $headers = $response->getHeaders();
+
+        if ($response->getStatus() === HttpStatus::PARTIAL_CONTENT || isset($headers["content-range"])) {
+            return $response; // Ranges refer to the encoded representation, so they cannot be encoded afterwards.
+        }
 
         if (isset($headers["content-encoding"])) {
             return $response; // Another request handler or middleware has already encoded the response.
