@@ -1364,15 +1364,15 @@ final class Http2Driver extends AbstractHttpDriver implements Http2Processor
     public function handlePriority(int $streamId, int $parentId, int $weight): void
     {
         if (!isset($this->streams[$streamId])) {
+            if ($streamId <= ($streamId & 1 ? $this->remoteStreamId : $this->localStreamId)) {
+                return; // Ignore priority frames on closed streams.
+            }
+
             if (!($streamId & 1) || $this->remainingStreams-- <= 0) {
                 throw new Http2ConnectionException(
                     "Invalid stream ID",
                     Http2Parser::PROTOCOL_ERROR
                 );
-            }
-
-            if ($streamId <= $this->remoteStreamId) {
-                return; // Ignore priority frames on closed streams.
             }
 
             // Open a new stream if the ID has not been seen before, but do not set

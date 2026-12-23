@@ -1005,6 +1005,58 @@ class Http2DriverTest extends HttpDriverTest
         self::assertSame("key=value", $request->getUri()->getQuery());
     }
 
+    public function testPriorityFramesOnClosedStreamsAreIgnored(): void
+    {
+        $this->initDriver(['concurrentStreamLimit' => 2]);
+
+        $input = new Queue;
+        $this->givenInput(new ReadableIterableStream($input->pipe()));
+        $frames = $this->whenReceivingFrames();
+
+        $input->push(Http2Parser::PREFACE);
+
+        self::assertTrue($frames->continue());
+        self::assertSame(Http2Parser::SETTINGS, $frames->getValue()['type']);
+
+        $headers = [
+            ":authority" => "localhost",
+            ":path" => "/",
+            ":scheme" => "http",
+            ":method" => "GET",
+        ];
+
+        $awaitResponse = static function (int $streamId) use ($frames): void {
+            while ($frames->continue()) {
+                $frame = $frames->getValue();
+                self::assertNotSame(Http2Parser::GOAWAY, $frame['type'], $frame['buffer']);
+                if ($frame['stream'] === $streamId && $frame['flags'] & Http2Parser::END_STREAM) {
+                    return;
+                }
+            }
+
+            self::fail("No response received on stream " . $streamId);
+        };
+
+        $this->pushes = ["/pushed"];
+        $input->push(self::packHeader($headers));
+        $awaitResponse(1);
+        $awaitResponse(2);
+
+        delay(0.1); // Allow the streams to be released.
+
+        for ($i = 0; $i < 5; $i++) {
+            // Client-initiated stream 1 and the pushed stream 2 are both closed.
+            $priority = \pack("NC", 0, 15);
+            $input->push(self::packFrame($priority, Http2Parser::PRIORITY, Http2Parser::NO_FLAG, 1));
+            $input->push(self::packFrame($priority, Http2Parser::PRIORITY, Http2Parser::NO_FLAG, 2));
+        }
+
+        $input->push(self::packHeader($headers, stream: 3));
+        $awaitResponse(3);
+
+        $input->complete();
+    }
+
     public function testPingFlood(): void
     {
         $client = $this->createClientMock();
