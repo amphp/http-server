@@ -301,7 +301,14 @@ final class Http1Driver extends AbstractHttpDriver
                     } elseif (\preg_match("#^https?://#i", $target)) { // absolute-form
                         $uri = Uri\Http::new($target);
 
-                        if ($uri->getHost() !== $host || $uri->getPort() !== $port) {
+                        // The URI host is normalized to lowercase and the port is null for the default port.
+                        $defaultPort = $uri->getScheme() === "https" ? 443 : 80;
+                        $targetPort = $uri->getPort() ?? $defaultPort;
+                        $hostPort = isset($matches[2]) ? (int) $matches[2] : $defaultPort;
+
+                        if ($uri->getHost() !== \strtolower($host)
+                            || ($targetPort !== $hostPort && $targetPort !== $port)
+                        ) {
                             throw new ClientException(
                                 $this->client,
                                 "Bad Request: target host mis-matched to host header",

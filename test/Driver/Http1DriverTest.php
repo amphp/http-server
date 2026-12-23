@@ -190,6 +190,77 @@ class Http1DriverTest extends HttpDriverTest
         $output->close();
     }
 
+    /**
+     * @return iterable<string, array{string, string, string}>
+     */
+    public function provideAbsoluteFormTargets(): iterable
+    {
+        yield 'default port' => ["http://example.com/foo", "example.com", "http://example.com/foo"];
+        yield 'default port in host' => ["http://example.com/foo", "example.com:80", "http://example.com/foo"];
+        yield 'default port in target' => ["http://example.com:80/foo", "example.com", "http://example.com/foo"];
+        yield 'default https port' => ["https://example.com/foo", "example.com", "https://example.com/foo"];
+        yield 'custom port' => ["http://example.com:81/foo", "example.com:81", "http://example.com:81/foo"];
+        yield 'uppercase' => ["http://Example.com/foo", "Example.com", "http://example.com/foo"];
+    }
+
+    /**
+     * @dataProvider provideAbsoluteFormTargets
+     */
+    public function testAbsoluteFormTarget(string $target, string $host, string $expected): void
+    {
+        $uri = null;
+
+        $driver = new Http1Driver(
+            new ClosureRequestHandler(function (Request $request) use (&$uri): Response {
+                $uri = (string) $request->getUri();
+                return new Response;
+            }),
+            $this->createErrorHandlerMock(0),
+            new NullLogger,
+        );
+
+        $driver->handleClient(
+            $this->createClientMock(), // Listening on port 80.
+            new ReadableBuffer("GET $target HTTP/1.1\r\nHost: $host\r\n\r\n"),
+            new WritableBuffer,
+        );
+
+        self::assertSame($expected, $uri);
+    }
+
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public function provideMismatchedAbsoluteFormTargets(): iterable
+    {
+        yield 'host' => ["http://example.com/foo", "example.org"];
+        yield 'port in target' => ["http://example.com:81/foo", "example.com"];
+        yield 'port in host' => ["http://example.com/foo", "example.com:81"];
+        yield 'port of other scheme' => ["https://example.com/foo", "example.com:80"];
+    }
+
+    /**
+     * @dataProvider provideMismatchedAbsoluteFormTargets
+     */
+    public function testMismatchedAbsoluteFormTarget(string $target, string $host): void
+    {
+        $driver = new Http1Driver(
+            new ClosureRequestHandler($this->createCallback(0)),
+            new DefaultErrorHandler,
+            new NullLogger,
+        );
+
+        $output = new WritableBuffer;
+
+        $driver->handleClient(
+            $this->createClientMock(), // Listening on port 80.
+            new ReadableBuffer("GET $target HTTP/1.1\r\nHost: $host\r\n\r\n"),
+            $output,
+        );
+
+        self::assertStringStartsWith("HTTP/1.0 400 Bad Request: target host mis-matched", $output->buffer());
+    }
+
     public function testIdentityBodyParseEmit(): void
     {
         $originalBody = "12345";
